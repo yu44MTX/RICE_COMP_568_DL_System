@@ -1,0 +1,137 @@
+{
+  "gpu": "NVIDIA A100-PCIE-40GB",
+  "experiments": {
+    "baseline": {
+      "time_s": 1.936,
+      "memory": {
+        "allocated_mb": 2778.1,
+        "reserved_mb": 4016.0,
+        "max_allocated_mb": 3416.3
+      }
+    },
+    "branch_comparison": [
+      {
+        "branch_id": 0,
+        "time_s": 0.991,
+        "speedup": 1.954,
+        "psnr_db": 14.82,
+        "memory": {
+          "allocated_mb": 2901.2,
+          "reserved_mb": 4020.2,
+          "max_allocated_mb": 3539.4
+        }
+      },
+      {
+        "branch_id": 1,
+        "time_s": 1.278,
+        "speedup": 1.515,
+        "psnr_db": 14.78,
+        "memory": {
+          "allocated_mb": 2900.8,
+          "reserved_mb": 4020.2,
+          "max_allocated_mb": 3541.1
+        }
+      },
+      {
+        "branch_id": 2,
+        "time_s": 1.31,
+        "speedup": 1.478,
+        "psnr_db": 14.61,
+        "memory": {
+          "allocated_mb": 2901.2,
+          "reserved_mb": 4020.2,
+          "max_allocated_mb": 3541.5
+        }
+      },
+      {
+        "branch_id": 3,
+        "time_s": 1.462,
+        "speedup": 1.324,
+        "psnr_db": 14.31,
+        "memory": {
+          "allocated_mb": 2901.0,
+          "reserved_mb": 4020.2,
+          "max_allocated_mb": 3541.1
+        }
+      }
+    ],
+    "strategy_comparison": [
+      {
+        "cache_interval": 3,
+        "mode": "uniform",
+        "time_s": 0.993,
+        "speedup": 1.949,
+        "psnr_db": 14.82
+      },
+      {
+        "cache_interval": 3,
+        "mode": "non-uniform",
+        "time_s": 1.009,
+        "speedup": 1.918,
+        "psnr_db": 14.82
+      },
+      {
+        "cache_interval": 5,
+        "mode": "uniform",
+        "time_s": 0.722,
+        "speedup": 2.681,
+        "psnr_db": 15.0
+      },
+      {
+        "cache_interval": 5,
+        "mode": "non-uniform",
+        "time_s": 0.75,
+        "speedup": 2.583,
+        "psnr_db": 15.0
+      },
+      {
+        "cache_interval": 7,
+        "mode": "uniform",
+        "time_s": 0.629,
+        "speedup": 3.077,
+        "psnr_db": 15.85
+      },
+      {
+        "cache_interval": 7,
+        "mode": "non-uniform",
+        "time_s": 0.741,
+        "speedup": 2.614,
+        "psnr_db": 15.85
+      }
+    ],
+    "memory_profiling": [
+      {
+        "config": "baseline",
+        "cache_interval": 1,
+        "time_s": 2.052,
+        "allocated_mb": 2782.1,
+        "peak_allocated_mb": 3420.3,
+        "reserved_mb": 4020.2
+      },
+      {
+        "config": "deepcache_N2",
+        "cache_interval": 2,
+        "time_s": 1.286,
+        "allocated_mb": 2903.0,
+        "peak_allocated_mb": 3543.2,
+        "reserved_mb": 4020.2
+      },
+      {
+        "config": "deepcache_N3",
+        "cache_interval": 3,
+        "time_s": 1.01,
+        "allocated_mb": 2902.5,
+        "peak_allocated_mb": 3542.7,
+        "reserved_mb": 4020.2
+      },
+      {
+        "config": "deepcache_N5",
+        "cache_interval": 5,
+        "time_s": 0.714,
+        "allocated_mb": 2902.1,
+        "peak_allocated_mb": 3542.4,
+        "reserved_mb": 4020.2
+      }
+    ]
+  }
+}

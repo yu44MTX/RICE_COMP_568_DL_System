@@ -1,0 +1,471 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+    stringstyle=\color{red}
+}
+
+\title{\textbf{COMP 468/568: Two-Step GNN Computation --- SDDMM + SpMM}}
+\author{Name: Yu Hu \quad NetID: yh188}
+\date{\today}
+
+\begin{document}
+\maketitle
+\vspace{-1em}
+
+% =========================================================
+\section{Overview}
+% =========================================================
+
+This project implements and evaluates the two core sparse operations
+in a Graph Neural Network (GNN) message-passing layer:
+
+\begin{enumerate}
+    \item \textbf{SDDMM (Sampled Dense-Dense Matrix Multiplication):}
+    For each edge $(i,j)$ in the graph, compute the dot product of
+    node embeddings $\mathrm{dot}(E[i,:],\; E[j,:])$ to produce edge weights.
+    This mirrors the attention score computation in Graph Attention Networks.
+
+    \item \textbf{SpMM (Sparse Matrix-Matrix Multiplication):}
+    Multiply the weighted adjacency matrix by the embedding matrix
+    $C = A_{\text{weighted}} \times E$ to produce new node embeddings.
+    This is the message aggregation step.
+\end{enumerate}
+
+Together, these form a complete GNN layer:
+\[
+E \;(M \times D) \;+\; A \;(M \times M,\;\text{CSR})
+\;\xrightarrow{\text{SDDMM}}\;
+A_{\text{weighted}}
+\;\xrightarrow{\text{SpMM}}\;
+C \;(M \times D).
+\]
+
+For each operation, two GPU implementations are developed and compared:
+\begin{itemize}
+    \item \textbf{Baseline:} One CUDA thread per nonzero edge (SDDMM) or per row (SpMM).
+    \item \textbf{Optimized (Warp-Based):} One CUDA warp (32 threads) per row for both operations.
+\end{itemize}
+
+Correctness is verified against CPU reference implementations.
+
+% =========================================================
+\section{Implementation Methodology}
+% =========================================================
+
+\subsection{Data Representation}
+
+The adjacency matrix $A \in \mathbb{R}^{M \times M}$ is stored in CSR format:
+\begin{itemize}
+    \item \texttt{row\_ptr}: array of length $M+1$
+    \item \texttt{col\_idx}: array of length $\text{nnz}$
+    \item \texttt{vals}: array of length $\text{nnz}$ (initially all 1, updated by SDDMM)
+\end{itemize}
+
+The node embedding matrix $E \in \mathbb{R}^{M \times D}$ is stored in row-major dense format,
+where $D = 64$ is the embedding dimension.
+
+The graph is loaded from an edge-list file, where each line ``\texttt{u v}''
+represents a directed edge $u \to v$ (i.e., $A[u,v] = 1$).
+
+% ---------------------------------------------------------
+\subsection{SDDMM Formulation}
+% ---------------------------------------------------------
+
+For each nonzero edge $p$ with source row $i$ and destination column $j$:
+\[
+\texttt{vals}[p] = \sum_{d=0}^{D-1} E[i, d] \cdot E[j, d]
+\]
+
+Total floating-point operations:
+$\mathrm{FLOPs}_{\text{SDDMM}} = 2 \times \text{nnz} \times D$.
+
+% ---------------------------------------------------------
+\subsection{SpMM Formulation}
+% ---------------------------------------------------------
+
+For row $i$ of the output:
+\[
+C[i, j] = \sum_{p = \texttt{row\_ptr}[i]}^{\texttt{row\_ptr}[i+1]-1}
+\texttt{vals}[p] \cdot E[\texttt{col\_idx}[p],\; j]
+\]
+
+Total floating-point operations:
+$\mathrm{FLOPs}_{\text{SpMM}} = 2 \times \text{nnz} \times D$.
+
+% ---------------------------------------------------------
+\subsection{SDDMM Baseline Kernel}
+% ---------------------------------------------------------
+
+The baseline assigns \textbf{one thread per nonzero edge}.
+An auxiliary \texttt{row\_indices} array maps each nonzero index $p$
+to its source row $i$.
+
+\begin{lstlisting}[language=C++]
+int p = blockIdx.x * blockDim.x + threadIdx.x;
+if (p >= nnz) return;
+int i = d_row_indices[p];
+int j = d_col_idx[p];
+float dot = 0.0f;
+for (int d = 0; d < D; ++d)
+    dot += d_E[i*D + d] * d_E[j*D + d];
+d_vals[p] = dot;
+\end{lstlisting}
+
+This is simple and correct, but requires the extra \texttt{row\_indices}
+array and offers no intra-edge parallelism.
+
+% ---------------------------------------------------------
+\subsection{SDDMM Optimized Kernel (Warp-Based)}
+% ---------------------------------------------------------
+
+The optimized kernel assigns \textbf{one warp per row}.
+Lanes within the warp split the nonzero edges of that row in a strided pattern:
+
+\begin{lstlisting}[language=C++]
+int row = global_tid / 32;
+int lane = threadIdx.x % 32;
+int start = d_row_ptr[row], end = d_row_ptr[row+1];
+for (int p = start + lane; p < end; p += 32) {
+    int col = d_col_idx[p];
+    float dot = 0.0f;
+    for (int d = 0; d < D; ++d)
+        dot += d_E[row*D + d] * d_E[col*D + d];
+    d_vals[p] = dot;
+}
+\end{lstlisting}
+
+Key advantages:
+\begin{itemize}
+    \item No \texttt{row\_indices} array needed --- the warp inherently knows its row.
+    \item Multiple edges per row are processed in parallel by different lanes.
+    \item The source embedding $E[\text{row},:]$ is shared across lanes via the L1 cache.
+\end{itemize}
+
+% ---------------------------------------------------------
+\subsection{SpMM Baseline Kernel}
+% ---------------------------------------------------------
+
+The baseline assigns \textbf{one thread per row}.
+Each thread iterates over all nonzeros in the row and all $D$ output columns:
+
+\begin{lstlisting}[language=C++]
+int row = blockIdx.x * blockDim.x + threadIdx.x;
+if (row >= M) return;
+for (int j = 0; j < N; ++j) d_C[row*N+j] = 0.0f;
+int start = d_row_ptr[row], end = d_row_ptr[row+1];
+for (int p = start; p < end; ++p) {
+    int col = d_col_idx[p];
+    float val = d_vals[p];
+    for (int j = 0; j < N; ++j)
+        d_C[row*N+j] += val * d_B[col*N+j];
+}
+\end{lstlisting}
+
+This serializes the entire $N$-dimension within a single thread,
+leading to limited parallelism and poor warp utilization.
+
+% ---------------------------------------------------------
+\subsection{SpMM Optimized Kernel (Warp-Based)}
+% ---------------------------------------------------------
+
+The optimized kernel assigns \textbf{one warp per row}.
+Lanes split across output columns in a strided manner:
+
+\begin{lstlisting}[language=C++]
+int row = global_tid / 32;
+int lane = threadIdx.x % 32;
+int start = d_row_ptr[row], end = d_row_ptr[row+1];
+for (int j = lane; j < N; j += 32) {
+    float acc = 0.0f;
+    for (int p = start; p < end; ++p) {
+        int col = d_col_idx[p];
+        acc += d_vals[p] * d_B[col*N + j];
+    }
+    d_C[row*N + j] = acc;
+}
+\end{lstlisting}
+
+Key advantages:
+\begin{itemize}
+    \item Column-wise parallelism: 32 lanes process 32 output columns simultaneously.
+    \item Improved memory coalescing when accessing $E$ (adjacent lanes access adjacent columns).
+    \item Better warp utilization compared to the one-thread-per-row baseline.
+\end{itemize}
+
+\paragraph{Grid Configuration.}
+For the warp-based kernels, the grid size is:
+\[
+\text{grid} = \left\lceil \frac{M \times 32}{\texttt{blockDim}} \right\rceil
+\]
+ensuring exactly one warp per row.
+
+% =========================================================
+\section{Experiment Setup}
+% =========================================================
+
+\subsection{Environment}
+
+\begin{itemize}
+    \item GPU: NVIDIA A100 (Compute Capability 8.0)
+    \item CUDA: 12.x
+    \item Precision: FP32
+    \item Compiler flags: \texttt{nvcc -O3 -arch=sm\_80}
+\end{itemize}
+
+\subsection{Correctness Test}
+
+The input graph (\texttt{graph\_edges.txt}) contains
+$M = 5$ nodes and $\text{nnz} = 8$ directed edges,
+with embedding dimension $D = 64$ and seed 42 for reproducibility.
+
+\subsection{Performance Benchmark}
+
+To evaluate performance, random sparse matrices are generated
+with varying sizes and densities:
+
+\begin{itemize}
+    \item Matrix sizes: $M \in \{256, 512, 1024, 2048\}$ (square adjacency)
+    \item Densities: $\{0.005, 0.01, 0.02\}$
+    \item Embedding dimension: $D = 64$
+\end{itemize}
+
+\subsection{Measurement Protocol}
+
+\begin{itemize}
+    \item 10 warm-up iterations (excluded from timing)
+    \item 100 timed repetitions using \texttt{cudaEvent}
+    \item Average kernel execution time reported
+\end{itemize}
+
+Throughput is computed as:
+\[
+\mathrm{GFLOP/s} =
+\frac{2 \cdot \text{nnz} \cdot D}
+{\mathrm{time\_ms} \times 10^{6}}
+\]
+
+\subsection{Correctness Verification}
+
+GPU outputs are compared against CPU reference implementations using:
+\[
+\mathrm{max\_abs\_diff} = \max_i |x_i^{\text{GPU}} - x_i^{\text{CPU}}|
+\]
+
+Acceptable thresholds:
+\begin{itemize}
+    \item SDDMM: $\mathrm{max\_abs\_diff} < 10^{-5}$
+    \item SpMM: $\mathrm{max\_abs\_diff} < 10^{-4}$ (looser due to accumulated floating-point error)
+\end{itemize}
+
+% =========================================================
+\section{Results}
+% =========================================================
+
+\subsection{Correctness}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l r l}
+\toprule
+Kernel & Implementation & max\_abs\_diff & Status \\
+\midrule
+SDDMM & baseline & 1.91e-06 & PASSED \\
+SDDMM & optimized (warp) & 1.91e-06 & PASSED \\
+SpMM  & baseline & 1.91e-06 & PASSED \\
+SpMM  & optimized (warp) & 1.91e-06 & PASSED \\
+\bottomrule
+\end{tabular}
+\caption{Correctness verification: maximum absolute error against CPU reference.}
+\label{tab:correctness}
+\end{table}
+
+All four kernels produce results matching the CPU reference within
+the specified tolerance, confirming numerical correctness.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{Figures/Assignment4/Terminal_results.jpg}
+  \caption{Terminal output confirming correctness of all four kernels.}
+  \label{fig:terminal_output}
+\end{figure}
+
+\subsection{Performance}
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{r r r r r r r r}
+\toprule
+$M$ & Density & nnz & Base (ms) & Opt (ms) & Base (GF/s) & Opt (GF/s) & Speedup \\
+\midrule
+\multicolumn{8}{c}{\textit{SDDMM}} \\
+\midrule
+256  & 0.005 &    330 & 0.0362 & 0.0092 &   1.17 &   4.61 & 3.95$\times$ \\
+256  & 0.01  &    652 & 0.0325 & 0.0096 &   2.57 &   8.67 & 3.37$\times$ \\
+256  & 0.02  &   1314 & 0.0294 & 0.0109 &   5.72 &  15.37 & 2.69$\times$ \\
+512  & 0.005 &   1287 & 0.0339 & 0.0101 &   4.86 &  16.25 & 3.34$\times$ \\
+512  & 0.01  &   2573 & 0.0191 & 0.0071 &  17.28 &  46.45 & 2.69$\times$ \\
+512  & 0.02  &   5171 & 0.0180 & 0.0094 &  36.80 &  70.09 & 1.90$\times$ \\
+1024 & 0.005 &   5220 & 0.0191 & 0.0093 &  34.93 &  71.53 & 2.05$\times$ \\
+1024 & 0.01  &  10527 & 0.0180 & 0.0138 &  74.86 &  97.80 & 1.31$\times$ \\
+1024 & 0.02  &  20955 & 0.0162 & 0.0207 & 165.42 & 129.75 & 0.78$\times$ \\
+2048 & 0.005 &  20950 & 0.0167 & 0.0175 & 160.20 & 153.46 & 0.96$\times$ \\
+2048 & 0.01  &  41989 & 0.0291 & 0.0294 & 184.80 & 182.69 & 0.99$\times$ \\
+2048 & 0.02  &  84281 & 0.0536 & 0.0541 & 201.09 & 199.30 & 0.99$\times$ \\
+\midrule
+\multicolumn{8}{c}{\textit{SpMM}} \\
+\midrule
+256  & 0.005 &    330 & 0.1471 & 0.0083 &   0.29 &   5.09 & 17.74$\times$ \\
+256  & 0.01  &    652 & 0.2533 & 0.0112 &   0.33 &   7.45 & 22.60$\times$ \\
+256  & 0.02  &   1314 & 0.4385 & 0.0123 &   0.38 &  13.67 & 35.65$\times$ \\
+512  & 0.005 &   1287 & 0.1806 & 0.0071 &   0.91 &  23.26 & 25.50$\times$ \\
+512  & 0.01  &   2573 & 0.2731 & 0.0080 &   1.21 &  41.39 & 34.31$\times$ \\
+512  & 0.02  &   5171 & 0.5056 & 0.0107 &   1.31 &  61.83 & 47.23$\times$ \\
+1024 & 0.005 &   5220 & 0.2775 & 0.0087 &   2.41 &  76.48 & 31.76$\times$ \\
+1024 & 0.01  &  10527 & 0.4990 & 0.0102 &   2.70 & 132.29 & 48.99$\times$ \\
+1024 & 0.02  &  20955 & 0.9213 & 0.0144 &   2.91 & 185.97 & 63.87$\times$ \\
+2048 & 0.005 &  20950 & 0.4874 & 0.0111 &   5.50 & 242.39 & 44.05$\times$ \\
+2048 & 0.01  &  41989 & 0.9387 & 0.0155 &   5.73 & 346.49 & 60.52$\times$ \\
+2048 & 0.02  &  84281 & 1.8072 & 0.0230 &   5.97 & 468.75 & 78.53$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Performance comparison: baseline vs.\ optimized kernels across matrix sizes and densities.}
+\label{tab:performance}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{Figures/Assignment4/throughput.png}
+  \caption{Throughput comparison (GFLOP/s, log scale) for SDDMM and SpMM across all configurations.}
+  \label{fig:throughput}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{Figures/Assignment4/speedup.png}
+  \caption{Speedup of warp-based kernels over baseline. SDDMM shows moderate gains at small scale;
+           SpMM achieves $17.7\times$--$78.5\times$ speedup consistently.}
+  \label{fig:speedup}
+\end{figure}
+
+% =========================================================
+\section{Analysis}
+% =========================================================
+
+\subsection{Baseline vs.\ Optimized: Architectural Comparison}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l l}
+\toprule
+Aspect & Baseline & Optimized (Warp-Based) \\
+\midrule
+\multicolumn{3}{l}{\textit{SDDMM}} \\
+Thread mapping & 1 thread / edge & 1 warp (32 threads) / row \\
+Edge parallelism & Independent threads & Lanes split edges within row \\
+Extra storage & \texttt{row\_indices} array & Not needed \\
+\midrule
+\multicolumn{3}{l}{\textit{SpMM}} \\
+Thread mapping & 1 thread / row & 1 warp (32 threads) / row \\
+Column parallelism & Serialized ($N$ loop) & 32 lanes $\times$ strided columns \\
+Memory coalescing & Poor (stride-$N$ access) & Good (adjacent lanes $\to$ adjacent cols) \\
+\bottomrule
+\end{tabular}
+\caption{Comparison of baseline and optimized kernel designs.}
+\label{tab:comparison}
+\end{table}
+
+\subsection{SpMM: Consistent Large Speedup}
+
+The SpMM warp-based kernel achieves
+$17.7\times$ to $78.5\times$ speedup across all configurations.
+The speedup grows with both $M$ and density:
+at $M=2048$, density $0.02$, the optimized kernel reaches
+468.75 GFLOP/s versus 5.97 GFLOP/s for the baseline.
+
+This is expected because the baseline assigns one thread per row
+and serializes all $D=64$ output columns, meaning only $M$ threads
+are active with poor warp utilization.
+The warp-based kernel distributes columns across 32 lanes,
+exposing $32\times$ more parallelism and improving memory coalescing
+(adjacent lanes access adjacent columns of $E$).
+
+\subsection{SDDMM: Moderate Speedup at Small Scale, Convergence at Large Scale}
+
+SDDMM shows a different pattern.
+At small sizes ($M \le 512$), the warp-based kernel achieves
+$1.9\times$ to $4.0\times$ speedup.
+However, at large sizes ($M = 2048$), the speedup approaches
+$1.0\times$ --- both implementations perform nearly identically.
+
+This is because the baseline SDDMM is already edge-parallel
+(one thread per nonzero), and at large nnz the GPU is fully saturated
+regardless of thread mapping.
+The warp-based advantage (eliminating \texttt{row\_indices} indirection,
+L1 cache reuse of source embeddings) is most visible when
+kernel launch overhead or memory latency dominates,
+which occurs at smaller problem sizes.
+At $M=1024$, density $0.02$, the warp-based kernel is actually
+slightly slower ($0.78\times$) due to the overhead of launching
+$32\times$ more threads than needed when edges per row are few.
+
+\subsection{Scaling with Problem Size}
+
+For SpMM, speedup increases monotonically with nnz because
+the baseline's per-thread serial work grows linearly with $D$
+while the warp-based kernel distributes it across lanes.
+Larger problems amplify this gap.
+
+For SDDMM, the trend reverses: speedup decreases as nnz grows
+because the baseline becomes increasingly efficient at saturating
+GPU compute and memory bandwidth, leaving less room for the
+warp-based optimization to exploit.
+
+\subsection{Correctness Considerations}
+
+Both implementations produce identical maximum absolute errors
+for matching configurations, confirming that the warp-based
+kernels perform mathematically equivalent operations.
+The SpMM tolerance ($10^{-4}$) is looser than SDDMM ($10^{-5}$)
+because SpMM accumulates more floating-point additions per output element,
+amplifying round-off error.
+
+% =========================================================
+\section{Conclusion}
+% =========================================================
+
+This experiment implemented and verified four CUDA kernels forming
+a complete GNN message-passing layer:
+
+\begin{itemize}
+    \item \textbf{SDDMM baseline} (1 thread/edge) and
+          \textbf{SDDMM optimized} (1 warp/row) for computing
+          edge attention weights.
+    \item \textbf{SpMM baseline} (1 thread/row) and
+          \textbf{SpMM optimized} (1 warp/row) for message aggregation.
+\end{itemize}
+
+All four kernels pass correctness verification against CPU references.
+The warp-based optimizations improve parallelism, memory coalescing,
+and hardware utilization.
+Benchmark results across 12 configurations ($M$ up to 2048)
+show that SpMM achieves $17.7\times$ to $78.5\times$ speedup
+with the warp-based kernel, while SDDMM achieves up to $4.0\times$
+at small scales and converges to parity at large scales
+where the baseline is already compute-saturated.
+
+\end{document}

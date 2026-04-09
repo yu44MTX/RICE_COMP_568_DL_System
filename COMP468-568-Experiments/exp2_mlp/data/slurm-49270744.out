@@ -1,0 +1,84 @@
+================================================
+Running on host: nid008345
+GPU info:
+NVIDIA A100-SXM4-80GB, 81920 MiB, 8.0
+NVIDIA A100-SXM4-80GB, 81920 MiB, 8.0
+NVIDIA A100-SXM4-80GB, 81920 MiB, 8.0
+NVIDIA A100-SXM4-80GB, 81920 MiB, 8.0
+================================================
+Activating Conda environment...
+Cleaning and rebuilding...
+rm -rf bin
+mkdir -p bin
+nvcc -arch=sm_80 -O3 -std=c++17 -I./src src/main.cu -o bin/dmlp -L/global/homes/y/yuhu/.conda/envs/COMP568/lib64 -L/global/homes/y/yuhu/.conda/math_libs/lib64 -lcublas
+Running performance sweep...
+Running baseline layers=512,512,512 batch=64
+Running activation_fused layers=512,512,512 batch=64
+Running baseline layers=512,512,512 batch=128
+Running activation_fused layers=512,512,512 batch=128
+Running baseline layers=512,512,512 batch=256
+Running activation_fused layers=512,512,512 batch=256
+Running baseline layers=512,512,512 batch=512
+Running activation_fused layers=512,512,512 batch=512
+Running baseline layers=1024,2048,1024 batch=64
+Running activation_fused layers=1024,2048,1024 batch=64
+Running baseline layers=1024,2048,1024 batch=128
+Running activation_fused layers=1024,2048,1024 batch=128
+Running baseline layers=1024,2048,1024 batch=256
+Running activation_fused layers=1024,2048,1024 batch=256
+Running baseline layers=1024,2048,1024 batch=512
+Running activation_fused layers=1024,2048,1024 batch=512
+Running baseline layers=2048,2048,2048 batch=64
+Running activation_fused layers=2048,2048,2048 batch=64
+Running baseline layers=2048,2048,2048 batch=128
+Running activation_fused layers=2048,2048,2048 batch=128
+Running baseline layers=2048,2048,2048 batch=256
+Running activation_fused layers=2048,2048,2048 batch=256
+Running baseline layers=2048,2048,2048 batch=512
+Running activation_fused layers=2048,2048,2048 batch=512
+Results stored in ../data/20260224_023508_mlp_sweep.csv
+================================================
+Results:
+impl,layers,batch,activation,time_ms,gflops
+baseline,512x512x512,64,relu,0.04,1521.88
+activation_fused,512x512x512,64,relu,0.04,1754.90
+baseline,512x512x512,128,relu,0.05,2605.34
+activation_fused,512x512x512,128,relu,0.04,3014.02
+baseline,512x512x512,256,relu,0.07,4093.98
+activation_fused,512x512x512,256,relu,0.06,4618.08
+baseline,512x512x512,512,relu,0.09,6200.13
+activation_fused,512x512x512,512,relu,0.08,6764.37
+baseline,1024x2048x1024,64,relu,0.22,2493.93
+activation_fused,1024x2048x1024,64,relu,0.21,2574.24
+baseline,1024x2048x1024,128,relu,0.15,7289.69
+activation_fused,1024x2048x1024,128,relu,0.14,7700.37
+baseline,1024x2048x1024,256,relu,0.22,9622.65
+activation_fused,1024x2048x1024,256,relu,0.21,10047.68
+baseline,1024x2048x1024,512,relu,0.34,12689.21
+activation_fused,1024x2048x1024,512,relu,0.33,13081.27
+baseline,2048x2048x2048,64,relu,0.13,8413.76
+activation_fused,2048x2048x2048,64,relu,0.12,8875.62
+baseline,2048x2048x2048,128,relu,0.21,10128.88
+activation_fused,2048x2048x2048,128,relu,0.20,10524.48
+baseline,2048x2048x2048,256,relu,0.33,13049.15
+activation_fused,2048x2048x2048,256,relu,0.32,13412.32
+baseline,2048x2048x2048,512,relu,0.58,14860.61
+activation_fused,2048x2048x2048,512,relu,0.57,15176.92
+================================================
+Running correctness verification tests...
+
+Test 1: 512x512x512 batch=64 baseline
+Verification: max_abs_diff=0.000205994 [PASS]
+Impl=baseline Batch=64 Layers=512x512x512 Time(ms)=41.29 GFLOP/s=1.63 Warmup=0 Iters=1
+
+Test 2: 1024x2048x1024 batch=128 baseline
+Verification: max_abs_diff=0.000984192 [PASS]
+Impl=baseline Batch=128 Layers=1024x2048x1024 Time(ms)=41.81 GFLOP/s=25.68 Warmup=0 Iters=1
+
+Test 3: 2048x2048x2048 batch=512 activation_fused
+Verification: max_abs_diff=0.00283813 [PASS]
+Impl=activation_fused Batch=512 Layers=2048x2048x2048 Time(ms)=33.40 GFLOP/s=257.22 Warmup=0 Iters=1
+================================================
+All experiments completed!
+Results saved in: data/
+================================================

@@ -1,0 +1,89 @@
+{
+  "gpu_info": {
+    "device": "NVIDIA A100-PCIE-40GB",
+    "memory_total_gb": 42.41
+  },
+  "experiments": [
+    {
+      "prompt": "a photo of an astronaut riding a horse on the moon, high quality, detailed",
+      "cache_interval": 2,
+      "baseline_time_s": 1.611,
+      "deepcache_time_s": 0.945,
+      "speedup": 1.705,
+      "psnr_db": 14.57,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a photo of an astronaut riding a horse on the moon, high quality, detailed",
+      "cache_interval": 3,
+      "baseline_time_s": 1.611,
+      "deepcache_time_s": 0.758,
+      "speedup": 2.125,
+      "psnr_db": 14.82,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a photo of an astronaut riding a horse on the moon, high quality, detailed",
+      "cache_interval": 5,
+      "baseline_time_s": 1.611,
+      "deepcache_time_s": 0.57,
+      "speedup": 2.827,
+      "psnr_db": 15.0,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a beautiful landscape painting of mountains at sunset, oil on canvas",
+      "cache_interval": 2,
+      "baseline_time_s": 1.634,
+      "deepcache_time_s": 0.934,
+      "speedup": 1.749,
+      "psnr_db": 30.9,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a beautiful landscape painting of mountains at sunset, oil on canvas",
+      "cache_interval": 3,
+      "baseline_time_s": 1.634,
+      "deepcache_time_s": 0.717,
+      "speedup": 2.28,
+      "psnr_db": 29.68,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a beautiful landscape painting of mountains at sunset, oil on canvas",
+      "cache_interval": 5,
+      "baseline_time_s": 1.634,
+      "deepcache_time_s": 0.563,
+      "speedup": 2.9,
+      "psnr_db": 23.92,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a cute cat sitting on a windowsill, photorealistic, 4k",
+      "cache_interval": 2,
+      "baseline_time_s": 1.631,
+      "deepcache_time_s": 0.969,
+      "speedup": 1.683,
+      "psnr_db": 22.79,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a cute cat sitting on a windowsill, photorealistic, 4k",
+      "cache_interval": 3,
+      "baseline_time_s": 1.631,
+      "deepcache_time_s": 0.735,
+      "speedup": 2.22,
+      "psnr_db": 21.39,
+      "num_inference_steps": 50
+    },
+    {
+      "prompt": "a cute cat sitting on a windowsill, photorealistic, 4k",
+      "cache_interval": 5,
+      "baseline_time_s": 1.631,
+      "deepcache_time_s": 0.572,
+      "speedup": 2.85,
+      "psnr_db": 20.42,
+      "num_inference_steps": 50
+    }
+  ]
+}

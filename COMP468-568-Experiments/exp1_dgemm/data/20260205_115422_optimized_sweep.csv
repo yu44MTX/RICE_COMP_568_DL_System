@@ -1,0 +1,13 @@
+version,impl,m,n,k,time_ms,gflops
+optimized,cublas,512,512,512,0.04,6276.17
+optimized,tiled,512,512,512,0.08,3257.56
+optimized,naive,512,512,512,0.19,1406.42
+optimized,cublas,1024,1024,1024,0.25,8463.09
+optimized,tiled,1024,1024,1024,0.39,5461.40
+optimized,naive,1024,1024,1024,1.19,1804.13
+optimized,cublas,2048,2048,2048,1.53,11225.18
+optimized,tiled,2048,2048,2048,2.50,6877.04
+optimized,naive,2048,2048,2048,7.97,2154.77
+optimized,cublas,4096,4096,4096,12.90,10657.76
+optimized,tiled,4096,4096,4096,19.08,7203.18
+optimized,naive,4096,4096,4096,78.81,1743.87

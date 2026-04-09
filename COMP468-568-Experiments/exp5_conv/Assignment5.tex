@@ -1,0 +1,416 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+    stringstyle=\color{red}
+}
+
+\title{\textbf{COMP 468/568: 2D Convolution CUDA Implementation}}
+\author{Name: Yu Hu \quad NetID: yh188}
+\date{\today}
+
+\begin{document}
+\maketitle
+\vspace{-1em}
+
+% =========================================================
+\section{Overview}
+% =========================================================
+
+This project implements and evaluates two CUDA kernels for
+2D convolution, a fundamental operation in Convolutional Neural Networks (CNNs).
+
+Given an input tensor $X \in \mathbb{R}^{C_{\text{in}} \times H \times W}$
+and a weight tensor $W \in \mathbb{R}^{C_{\text{out}} \times C_{\text{in}} \times K \times K}$,
+the goal is to compute the output tensor:
+\[
+Y[oc, oh, ow] = \sum_{ic=0}^{C_{\text{in}}-1}
+\sum_{kh=0}^{K-1} \sum_{kw=0}^{K-1}
+X[ic,\; oh \cdot s - p + kh,\; ow \cdot s - p + kw]
+\;\cdot\;
+W[oc, ic, kh, kw]
+\]
+where $s$ is the stride and $p$ is the padding.
+The output spatial dimensions are:
+\[
+H_{\text{out}} = \frac{H + 2p - K}{s} + 1, \qquad
+W_{\text{out}} = \frac{W + 2p - K}{s} + 1.
+\]
+
+Two GPU implementations are developed and compared:
+\begin{itemize}
+    \item \textbf{Naive:} Each thread computes one output pixel for one filter.
+    \item \textbf{Tiled (Shared Memory):} Each thread block collaboratively loads
+          input patches and filter weights into shared memory, reducing global memory traffic.
+\end{itemize}
+
+Correctness is verified against a CPU reference implementation.
+
+% =========================================================
+\section{Implementation Methodology}
+% =========================================================
+
+\subsection{Data Layout and Indexing}
+
+All tensors use NCHW-like row-major layout (batch dimension omitted):
+\begin{itemize}
+    \item Input: $\texttt{index}(c, h, w) = (c \cdot H + h) \cdot W + w$
+    \item Weight: $\texttt{index}(oc, ic, kh, kw) = ((oc \cdot C_{\text{in}} + ic) \cdot K + kh) \cdot K + kw$
+    \item Output: $\texttt{index}(oc, oh, ow) = (oc \cdot H_{\text{out}} + oh) \cdot W_{\text{out}} + ow$
+\end{itemize}
+
+\subsection{FLOPs Computation}
+
+Each output element requires $K \times K \times C_{\text{in}}$ multiply-add pairs:
+\[
+\mathrm{FLOPs} = 2 \times C_{\text{out}} \times H_{\text{out}} \times W_{\text{out}}
+\times C_{\text{in}} \times K^2
+\]
+
+% ---------------------------------------------------------
+\subsection{Naive Kernel}
+% ---------------------------------------------------------
+
+The naive kernel assigns \textbf{one thread per output element} $(oc, oh, ow)$:
+
+\begin{itemize}
+    \item Grid: $(\lceil W_{\text{out}}/16 \rceil,\; \lceil H_{\text{out}}/16 \rceil,\; C_{\text{out}})$
+    \item Block: $(16, 16, 1)$
+    \item Thread $(tx, ty)$ in block $(bx, by, bz)$ computes output at
+          $ow = bx \cdot 16 + tx$, $oh = by \cdot 16 + ty$, $oc = bz$
+\end{itemize}
+
+\begin{lstlisting}[language=C++]
+float acc = 0.0f;
+for (int ic = 0; ic < Cin; ++ic)
+  for (int kh = 0; kh < K; ++kh)
+    for (int kw = 0; kw < K; ++kw) {
+      int ih = oh * stride - padding + kh;
+      int iw = ow * stride - padding + kw;
+      if (ih >= 0 && ih < H && iw >= 0 && iw < W)
+        acc += input[idx(ic,ih,iw)] * weight[idx(oc,ic,kh,kw)];
+    }
+output[idx(oc, oh, ow)] = acc;
+\end{lstlisting}
+
+This approach is straightforward but suffers from redundant global memory reads:
+neighboring threads in the same block re-read overlapping input regions
+due to the $K \times K$ receptive field.
+
+% ---------------------------------------------------------
+\subsection{Tiled Shared Memory Kernel}
+% ---------------------------------------------------------
+
+The tiled kernel reduces global memory traffic by staging data
+in shared memory. For each input channel $ic$, the block cooperatively loads:
+
+\begin{enumerate}
+    \item An \textbf{input patch} of size
+    $P_h \times P_w$ where $P_h = (B-1) \cdot s + K$, $P_w = (B-1) \cdot s + K$
+    (with $B = 16$ the block size).
+    This covers the full receptive field needed by all threads in the block,
+    including halo regions caused by padding.
+
+    \item A \textbf{filter tile} of size $K \times K$ for the current $(oc, ic)$ pair.
+\end{enumerate}
+
+\begin{lstlisting}[language=C++]
+for (int ic = 0; ic < Cin; ++ic) {
+    // Collaborative loading of input patch
+    for (int idx = tid; idx < patch_h*patch_w; idx += blockDim)
+        tile_input[idx] = padded_input(ic, ...);
+    // Load filter tile
+    for (int idx = tid; idx < K*K; idx += blockDim)
+        tile_weight[idx] = weight(oc, ic, ...);
+    __syncthreads();
+    // Compute using shared memory
+    for (int kh = 0; kh < K; ++kh)
+      for (int kw = 0; kw < K; ++kw)
+        acc += tile_input[base_row+kh][base_col+kw]
+             * tile_weight[kh*K + kw];
+    __syncthreads();
+}
+\end{lstlisting}
+
+Key advantages:
+\begin{itemize}
+    \item Each input element is loaded from global memory \textbf{once per block}
+          instead of up to $K^2$ times.
+    \item Filter weights are also staged in shared memory for fast access.
+    \item \texttt{\_\_syncthreads()} ensures all data is loaded before computation begins.
+\end{itemize}
+
+\paragraph{Shared Memory Usage.}
+Per block, the shared memory requirement is:
+\[
+\mathrm{smem} = (P_h \times P_w + K^2) \times 4 \;\text{bytes}
+\]
+For $K=3$, $s=1$, $B=16$: $P_h = P_w = 18$, so
+$\mathrm{smem} = (324 + 9) \times 4 = 1332$ bytes --- well within the 48~KB limit.
+
+% =========================================================
+\section{Experiment Setup}
+% =========================================================
+
+\subsection{Environment}
+
+\begin{itemize}
+    \item GPU: NVIDIA A100 (Compute Capability 8.0)
+    \item CUDA: 12.x
+    \item Precision: FP32
+    \item Compiler flags: \texttt{nvcc -O3 -arch=sm\_80 -std=c++17}
+\end{itemize}
+
+\subsection{Workload Sweep}
+
+The benchmark sweeps across:
+\begin{itemize}
+    \item Spatial sizes: $H = W \in \{256, 512, 1024\}$
+    \item Output filters: $C_{\text{out}} \in \{32, 64, 128\}$
+    \item Fixed parameters: $C_{\text{in}} = 32$, $K = 3$, stride $= 1$, padding $= 1$
+\end{itemize}
+
+This produces $3 \times 3 = 9$ configurations per kernel, for a total of 18 runs.
+
+\subsection{Measurement Protocol}
+
+\begin{itemize}
+    \item Kernel timed using \texttt{cudaEvent} (single launch, no warm-up in current harness)
+    \item Throughput computed as:
+    \[
+    \mathrm{GFLOP/s} = \frac{2 \cdot C_{\text{out}} \cdot H_{\text{out}} \cdot W_{\text{out}}
+    \cdot C_{\text{in}} \cdot K^2}{\mathrm{time\_ms} \times 10^6}
+    \]
+\end{itemize}
+
+\subsection{Correctness Verification}
+
+GPU output is compared against CPU reference:
+\[
+\mathrm{max\_abs\_error} = \max_i |Y_i^{\text{GPU}} - Y_i^{\text{CPU}}|
+\]
+Acceptable threshold: $\mathrm{max\_abs\_error} \le 10^{-3}$.
+
+% =========================================================
+\section{Results}
+% =========================================================
+
+\subsection{Correctness}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l r r r l}
+\toprule
+Impl & $H \times W$ & $C_{\text{out}}$ & max\_abs\_error & Status \\
+\midrule
+naive & $256 \times 256$ & 64 & 2.15e-06 & PASSED \\
+tiled & $256 \times 256$ & 64 & 2.15e-06 & PASSED \\
+naive & $512 \times 512$ & 64 & 5.72e-06 & PASSED \\
+tiled & $512 \times 512$ & 64 & 5.72e-06 & PASSED \\
+naive & $1024 \times 1024$ & 64 & 2.29e-05 & PASSED \\
+tiled & $1024 \times 1024$ & 64 & 2.29e-05 & PASSED \\
+\bottomrule
+\end{tabular}
+\caption{Correctness verification: maximum absolute error against CPU reference.}
+\label{tab:correctness}
+\end{table}
+
+All errors are well below the $10^{-3}$ threshold, confirming numerical correctness.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{Figures/Assignment5/Terminal.jpg}
+  \caption{Terminal output confirming correctness of both kernels.}
+  \label{fig:terminal_output}
+\end{figure}
+
+\subsection{Performance}
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{l r r r r r}
+\toprule
+Impl & $H \times W$ & $C_{\text{out}}$ & Time (ms) & GFLOP/s & Speedup \\
+\midrule
+naive & $256^2$ & 32  & 1.20  & 1006.28 & --- \\
+tiled & $256^2$ & 32  & 1.39  &  866.27 & 0.86$\times$ \\
+naive & $256^2$ & 64  & 1.90  & 1272.97 & --- \\
+tiled & $256^2$ & 64  & 2.43  &  995.64 & 0.78$\times$ \\
+naive & $256^2$ & 128 & 3.40  & 1420.90 & --- \\
+tiled & $256^2$ & 128 & 4.07  & 1186.14 & 0.83$\times$ \\
+\midrule
+naive & $512^2$ & 32  & 4.22  & 1145.60 & --- \\
+tiled & $512^2$ & 32  & 4.30  & 1124.97 & 0.98$\times$ \\
+naive & $512^2$ & 64  & 8.20  & 1179.10 & --- \\
+tiled & $512^2$ & 64  & 8.45  & 1143.30 & 0.97$\times$ \\
+naive & $512^2$ & 128 & 16.22 & 1191.29 & --- \\
+tiled & $512^2$ & 128 & 16.71 & 1156.82 & 0.97$\times$ \\
+\midrule
+naive & $1024^2$ & 32  & 16.56 & 1167.20 & --- \\
+tiled & $1024^2$ & 32  & 22.46 &  860.69 & 0.74$\times$ \\
+naive & $1024^2$ & 64  & 47.46 &  814.47 & --- \\
+tiled & $1024^2$ & 64  & 43.04 &  898.09 & 1.10$\times$ \\
+naive & $1024^2$ & 128 & 78.85 &  980.45 & --- \\
+tiled & $1024^2$ & 128 & 67.28 & 1148.99 & 1.17$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Performance comparison: naive vs.\ tiled kernel across spatial sizes and filter counts.}
+\label{tab:performance}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{Figures/Assignment5/throughput.png}
+  \caption{Throughput comparison (GFLOP/s) for naive and tiled kernels.}
+  \label{fig:throughput}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{Figures/Assignment5/speedup.png}
+  \caption{Speedup of tiled kernel over naive kernel.
+           The tiled kernel only outperforms naive at the largest problem sizes ($1024^2$, $C_{\text{out}} \ge 64$).}
+  \label{fig:speedup}
+\end{figure}
+
+% =========================================================
+\section{Analysis}
+% =========================================================
+
+\subsection{Naive vs.\ Tiled: Architectural Comparison}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l l}
+\toprule
+Aspect & Naive & Tiled (Shared Memory) \\
+\midrule
+Thread mapping & 1 thread / output pixel & 1 thread / output pixel \\
+Memory source & Global memory only & Shared memory (staged) \\
+Input reuse & None (redundant reads) & $K^2\times$ reuse per element \\
+Filter access & Global memory & Shared memory tile \\
+Synchronization & None needed & \texttt{\_\_syncthreads()} per channel \\
+Shared memory & 0 bytes & $(P_h \cdot P_w + K^2) \times 4$ bytes \\
+\bottomrule
+\end{tabular}
+\caption{Comparison of naive and tiled kernel designs.}
+\label{tab:comparison}
+\end{table}
+
+\subsection{Observed Results: Tiled Is Not Always Faster}
+
+Contrary to the theoretical expectation of shared memory superiority,
+the tiled kernel is \textbf{slower} than naive in 7 out of 9 configurations,
+and only achieves a modest speedup ($1.10$--$1.17\times$)
+at the largest problem size ($1024^2$, $C_{\text{out}} \ge 64$).
+
+This is an important and instructive result.
+
+\subsection{Why the Naive Kernel Performs Well}
+
+\paragraph{A100 L2 Cache Effect.}
+The A100 features a 40~MB L2 cache.
+For a $3 \times 3$ kernel with stride 1,
+the input data reuse pattern is highly regular:
+neighboring threads access nearly identical memory regions.
+The hardware L2 cache effectively captures this reuse pattern
+\textbf{without} explicit shared memory staging, allowing
+the naive kernel to achieve high throughput ($1000$--$1400$ GFLOP/s)
+with simple code and no synchronization overhead.
+
+\paragraph{Synchronization Overhead of Tiling.}
+The tiled kernel calls \texttt{\_\_syncthreads()} twice per input channel
+($2 \times C_{\text{in}} = 64$ barriers per output pixel).
+Each barrier stalls all threads in the block until
+the slowest thread completes its load.
+For small $K = 3$, the compute-to-sync ratio is low:
+only $K^2 = 9$ multiply-adds per synchronization pair.
+This overhead erodes the memory traffic savings.
+
+\paragraph{Collaborative Loading Overhead.}
+The tiled kernel's patch loading loop
+(\texttt{for (idx = tid; idx < patch\_elems; idx += blockDim)})
+involves integer division/modulo for 2D index computation,
+adding ALU overhead absent in the naive kernel.
+
+\subsection{When Tiling Helps: Large Problem Sizes}
+
+At $H = W = 1024$ with $C_{\text{out}} = 128$,
+the tiled kernel achieves $1.17\times$ speedup.
+At this scale:
+\begin{itemize}
+    \item The input tensor ($32 \times 1024 \times 1024 = 128$ MB) overflows the L2 cache,
+          reducing the naive kernel's implicit caching benefit.
+    \item More thread blocks are launched, amortizing kernel setup costs
+          and improving occupancy.
+    \item The per-block shared memory reuse ($7.1\times$ fewer global reads)
+          becomes significant relative to the synchronization cost.
+\end{itemize}
+
+\subsection{Theoretical vs.\ Practical Memory Traffic}
+
+The theoretical reduction in global memory reads per input channel is:
+\[
+\text{Naive: } 16 \times 16 \times K^2 = 2304 \text{ reads}
+\quad \text{vs.} \quad
+\text{Tiled: } P_h \times P_w = 324 \text{ reads}
+\]
+a $7.1\times$ reduction. However, this analysis assumes every naive read
+goes to global memory. In practice, the A100's L2 cache services
+most of the redundant reads, reducing the effective ratio to much less than $7\times$.
+The tiled kernel's advantage only materializes when the working set
+exceeds the L2 cache capacity.
+
+\subsection{Lessons Learned}
+
+\begin{enumerate}
+    \item Modern GPU caches (especially A100's 40~MB L2) can make
+          ``naive'' kernels surprisingly competitive for regular access patterns.
+    \item Shared memory tiling has overhead (\texttt{\_\_syncthreads()}, index math)
+          that must be amortized by sufficient data reuse.
+    \item For small kernels ($K = 3$), the reuse factor ($K^2 = 9$) may not justify
+          the tiling overhead unless the problem size is large enough
+          to overflow hardware caches.
+    \item A more effective optimization might tile across $C_{\text{in}}$
+          or use register-level blocking to reduce synchronization frequency.
+\end{enumerate}
+
+% =========================================================
+\section{Conclusion}
+% =========================================================
+
+This experiment implemented and verified two CUDA kernels for 2D convolution:
+
+\begin{itemize}
+    \item \textbf{Naive kernel:} One thread per output element,
+          reading all inputs from global memory.
+    \item \textbf{Tiled kernel:} Shared memory staging of input patches
+          and filter weights, reducing global memory traffic by up to $7\times$.
+\end{itemize}
+
+Both kernels produce numerically correct results matching the CPU reference
+within the $10^{-3}$ tolerance (max error $\le 2.3 \times 10^{-5}$).
+
+Performance results reveal that the tiled kernel is not universally faster:
+it underperforms the naive kernel at small-to-medium problem sizes
+due to synchronization overhead and the A100's effective L2 caching,
+but achieves up to $1.17\times$ speedup at the largest configuration
+($1024^2$, $C_{\text{out}} = 128$) where the working set exceeds the L2 cache.
+This highlights the importance of profiling over theoretical analysis
+and the impact of modern GPU cache hierarchies on optimization strategies.
+
+\end{document}

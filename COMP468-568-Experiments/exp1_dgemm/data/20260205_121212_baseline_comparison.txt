@@ -1,0 +1,15 @@
+======================================
+GEMM Performance Comparison
+Version: baseline
+======================================
+
+| Size    | naive (GFLOP/s) | tiled (GFLOP/s) | cublas (GFLOP/s) | tiled speedup | tiled vs cublas |
+|---------|-----------------|-----------------|------------------|---------------|-----------------|
+| 512³   |         1815.54 |         2153.12 |          6464.31 |          1.18x |           33.3% |
+| 1024³  |         1782.67 |         2706.55 |          8876.66 |          1.51x |           30.4% |
+| 2048³  |         1855.54 |         2828.54 |          9409.83 |          1.52x |           30.0% |
+| 4096³  |         1609.05 |         2711.91 |          9725.55 |          1.68x |           27.8% |
+
+Note: speedup = tiled/naive, efficiency = tiled/cublas * 100%
+
+Results saved to: ../data/20260205_121212_baseline_comparison.txt

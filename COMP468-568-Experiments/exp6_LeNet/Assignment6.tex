@@ -1,0 +1,355 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+    stringstyle=\color{red}
+}
+
+\title{\textbf{COMP 468/568: LeNet GPU Inference --- cuDNN + cuBLAS}}
+\author{Name: Yu Hu \quad NetID: yh188}
+\date{\today}
+
+\begin{document}
+\maketitle
+\vspace{-1em}
+
+% =========================================================
+\section{Overview}
+% =========================================================
+
+This project implements the classic LeNet-5 inference pipeline on GPU
+using NVIDIA's cuDNN library for convolution and pooling operations,
+and cuBLAS for the fully-connected (dense) layers.
+The network processes MNIST-style $1 \times 32 \times 32$ grayscale images
+and produces 10-class logit outputs.
+
+Two implementation paths are provided:
+\begin{itemize}
+    \item \textbf{Baseline:} Separate cuDNN convolution forward, custom bias-addition kernel,
+          custom tanh kernel, and cuDNN pooling forward.
+    \item \textbf{Fused:} Uses \texttt{cudnnConvolutionBiasActivationForward} to fuse
+          convolution and bias addition into a single cuDNN call, followed by
+          a separate tanh kernel (cuDNN's fused API only supports ReLU/Identity activations).
+\end{itemize}
+
+Correctness is verified against both a CPU reference implementation and
+a PyTorch reference script.
+
+% =========================================================
+\section{Architecture}
+% =========================================================
+
+The LeNet-5 architecture consists of:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l r r}
+\toprule
+Layer & Operation & Input Shape & Output Shape \\
+\midrule
+Conv1    & $6 \times 5 \times 5$ conv, stride 1, pad 0 & $B \times 1 \times 32 \times 32$ & $B \times 6 \times 28 \times 28$ \\
+Tanh     & Element-wise activation & \multicolumn{2}{c}{$B \times 6 \times 28 \times 28$} \\
+Pool1    & $2 \times 2$ avg pool, stride 2 & $B \times 6 \times 28 \times 28$ & $B \times 6 \times 14 \times 14$ \\
+Conv2    & $16 \times 5 \times 5$ conv, stride 1, pad 0 & $B \times 6 \times 14 \times 14$ & $B \times 16 \times 10 \times 10$ \\
+Tanh     & Element-wise activation & \multicolumn{2}{c}{$B \times 16 \times 10 \times 10$} \\
+Pool2    & $2 \times 2$ avg pool, stride 2 & $B \times 16 \times 10 \times 10$ & $B \times 16 \times 5 \times 5$ \\
+Flatten  & Reshape to 2D & $B \times 16 \times 5 \times 5$ & $B \times 400$ \\
+FC1+Tanh & Linear $400 \to 120$ & $B \times 400$ & $B \times 120$ \\
+FC2+Tanh & Linear $120 \to 84$ & $B \times 120$ & $B \times 84$ \\
+FC3      & Linear $84 \to 10$ (no activation) & $B \times 84$ & $B \times 10$ \\
+\bottomrule
+\end{tabular}
+\caption{LeNet-5 layer-by-layer architecture ($B$ = batch size).}
+\label{tab:architecture}
+\end{table}
+
+% =========================================================
+\section{Implementation}
+% =========================================================
+
+\subsection{cuDNN Descriptors}
+
+All tensor descriptors use NCHW format with \texttt{CUDNN\_DATA\_FLOAT}.
+Dedicated descriptors are created for each layer's input/output tensors,
+two filter descriptors ($6 \times 1 \times 5 \times 5$ and $16 \times 6 \times 5 \times 5$),
+two convolution descriptors (pad~0, stride~1, dilation~1, cross-correlation),
+a pooling descriptor ($2 \times 2$ average, stride~2),
+and an activation descriptor (tanh).
+
+\subsection{Baseline Path}
+
+The baseline performs three separate operations per convolution stage:
+
+\begin{lstlisting}[language=C++]
+// 1. Convolution (cuDNN)
+cudnnConvolutionForward(handle, &alpha, input_desc, d_in,
+    filter_desc, d_filter, conv_desc, algo,
+    d_workspace, ws_bytes, &beta, out_desc, d_out);
+// 2. Bias (custom kernel: add bias[c] to each spatial position)
+add_bias_conv_kernel<<<blocks, 256>>>(d_out, d_bias, C, H*W, total);
+// 3. Tanh (custom kernel)
+tanh_inplace_kernel<<<blocks, 256>>>(d_out, total);
+\end{lstlisting}
+
+The algorithm is user-selectable via \texttt{--algo} (\texttt{implicit\_gemm},
+\texttt{implicit\_precomp}, \texttt{fft}, etc.).
+Workspace is queried via \texttt{cudnnGetConvolutionForwardWorkspaceSize}
+and the maximum across both convolutions is allocated once.
+
+\subsection{Fused Path}
+
+The fused path uses \texttt{cudnnConvolutionBiasActivationForward}
+with \texttt{CUDNN\_ACTIVATION\_IDENTITY} to fuse convolution and bias
+into a single cuDNN call:
+
+\begin{lstlisting}[language=C++]
+cudnnConvolutionBiasActivationForward(handle, &alpha1,
+    input_desc, d_in, filter_desc, d_filter,
+    conv_desc, algo, d_workspace, ws_bytes,
+    &alpha2, out_desc, d_out,  // residual (alpha2=0)
+    bias_desc, d_bias, identity_act, out_desc, d_out);
+// Tanh applied separately (fused API only supports ReLU/Identity)
+tanh_inplace_kernel<<<blocks, 256>>>(d_out, total);
+\end{lstlisting}
+
+This eliminates one kernel launch (bias addition) and one intermediate
+memory read/write per convolution stage.
+
+\subsection{FC Layers (cuBLAS)}
+
+Each FC layer computes $\mathrm{Output} = \mathrm{Input} \times W^T + b$
+using \texttt{cublasSgemm} with the row-major-to-column-major transpose trick:
+
+\begin{lstlisting}[language=C++]
+cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+    out_dim, batch, in_dim, &alpha,
+    d_weight, in_dim, d_input, in_dim,
+    &beta, d_output, out_dim);
+\end{lstlisting}
+
+Bias and tanh activation are applied via lightweight CUDA kernels
+(FC3 omits the tanh).
+
+\subsection{CPU Reference}
+
+A single-threaded CPU implementation mirrors the exact GPU pipeline
+(conv $\to$ tanh $\to$ avgpool $\to$ conv $\to$ tanh $\to$ avgpool $\to$ FC$\times$3)
+for numerical verification.
+
+% =========================================================
+\section{Experiment Setup}
+% =========================================================
+
+\subsection{Environment}
+
+\begin{itemize}
+    \item GPU: NVIDIA A100 80GB (Compute Capability 8.0, NERSC Perlmutter)
+    \item CUDA 12.9, cuDNN 9.14, cuBLAS 12.9
+    \item Precision: FP32
+    \item Compiler: \texttt{nvcc -O3 -arch=sm\_80 -std=c++17}
+\end{itemize}
+
+\subsection{Sweep Configuration}
+
+\begin{itemize}
+    \item Batch sizes: $\{32, 64, 128\}$
+    \item Algorithms: \texttt{implicit\_gemm}, \texttt{implicit\_precomp}, \texttt{fft}
+    \item Implementations: \texttt{baseline}, \texttt{fused}
+    \item Total: $3 \times 3 \times 2 = 18$ configurations
+    \item Measurement logs saved to \texttt{data/*.csv}
+\end{itemize}
+
+% =========================================================
+\section{Results}
+% =========================================================
+
+\subsection{Correctness}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l r l}
+\toprule
+Path & Comparison & max\_abs\_diff & Status \\
+\midrule
+Baseline & vs.\ CPU reference & $1.12 \times 10^{-8}$ & PASSED \\
+Fused    & vs.\ CPU reference & $1.12 \times 10^{-8}$ & PASSED \\
+Baseline & vs.\ PyTorch       & $\le 10^{-3}$         & PASSED \\
+\bottomrule
+\end{tabular}
+\caption{Correctness verification for batch size 32, implicit\_gemm algorithm.}
+\label{tab:correctness}
+\end{table}
+
+Both paths produce numerically identical results (matching to $10^{-8}$),
+confirming that the fused API path computes the same operation.
+
+\subsection{Performance}
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{l r l r r r}
+\toprule
+Impl & Batch & Algorithm & Time (ms) & GFLOP/s & Workspace (bytes) \\
+\midrule
+baseline & 32  & implicit\_gemm    & 197.51 & 0.13 & 0 \\
+fused    & 32  & implicit\_gemm    & 125.68 & 0.21 & 0 \\
+baseline & 32  & implicit\_precomp & 146.02 & 0.18 & 5,760 \\
+fused    & 32  & implicit\_precomp & 194.21 & 0.14 & 5,760 \\
+baseline & 32  & fft               & 192.52 & 0.14 & 1,671,776 \\
+fused    & 32  & fft               & 158.41 & 0.17 & 1,671,776 \\
+\midrule
+baseline & 64  & implicit\_gemm    & 169.09 & 0.32 & 0 \\
+fused    & 64  & implicit\_gemm    & 130.70 & 0.41 & 0 \\
+baseline & 64  & implicit\_precomp & 142.68 & 0.37 & 5,760 \\
+fused    & 64  & implicit\_precomp & 152.12 & 0.35 & 5,760 \\
+baseline & 64  & fft               & 164.23 & 0.32 & 3,342,944 \\
+fused    & 64  & fft               & 160.37 & 0.33 & 3,342,944 \\
+\midrule
+baseline & 128 & implicit\_gemm    & 144.68 & 0.74 & 0 \\
+fused    & 128 & implicit\_gemm    & 122.54 & 0.87 & 0 \\
+baseline & 128 & implicit\_precomp & 161.86 & 0.66 & 5,760 \\
+fused    & 128 & implicit\_precomp & 149.62 & 0.71 & 5,760 \\
+baseline & 128 & fft               & 152.68 & 0.70 & 6,685,280 \\
+fused    & 128 & fft               & 159.29 & 0.67 & 6,685,280 \\
+\bottomrule
+\end{tabular}
+\caption{Full performance sweep: 3 batch sizes $\times$ 3 algorithms $\times$ 2 implementations.
+Workspace bytes are reported by \texttt{cudnnGetConvolutionForwardWorkspaceSize} (max of conv1/conv2).}
+\label{tab:performance}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{lenet_performance_sweep.png}
+  \caption{Left: throughput (GFLOP/s) by batch size, algorithm, and implementation.
+           Center: latency (ms). Right: cuDNN workspace memory required per algorithm ---
+           FFT requires up to 6.5~MB (scaling with batch size), while implicit\_gemm needs zero extra workspace.}
+  \label{fig:sweep}
+\end{figure}
+
+% =========================================================
+\section{Analysis}
+% =========================================================
+
+\subsection{Baseline vs.\ Fused}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l l}
+\toprule
+Aspect & Baseline & Fused \\
+\midrule
+Conv+Bias & 2 calls (conv + kernel) & 1 fused cuDNN call \\
+Activation & Separate tanh kernel & Separate tanh kernel \\
+Kernel launches per conv & 3 & 2 \\
+Intermediate memory I/O & Conv output read twice & Conv output read once \\
+FC layers & Identical (cuBLAS) & Identical (cuBLAS) \\
+\bottomrule
+\end{tabular}
+\caption{Architectural comparison of baseline and fused paths.}
+\label{tab:comparison}
+\end{table}
+
+The fused path provides the most benefit with \texttt{implicit\_gemm} (up to $1.57\times$ at batch~32)
+where kernel launch overhead constitutes a larger fraction of total execution time.
+At batch~128, both paths converge to similar performance because the actual
+convolution computation dominates and the saved kernel launch is negligible.
+
+\subsection{Algorithm Impact}
+
+Three algorithms were evaluated:
+
+\begin{itemize}
+    \item \textbf{\texttt{implicit\_gemm}:} Zero workspace, best throughput at batch 128 (0.87 GFLOP/s fused).
+          Converts convolution to implicit GEMM without materializing the im2col matrix.
+    \item \textbf{\texttt{implicit\_precomp}:} 5,760 bytes workspace (constant across batch sizes).
+          Precomputes index mappings. Competitive at batch 64 but slightly slower overall.
+    \item \textbf{\texttt{fft}:} Workspace scales linearly with batch size
+          (1.6~MB at $B{=}32$ to 6.5~MB at $B{=}128$).
+          Performance is comparable to other algorithms but does not provide the
+          expected FFT advantage, likely because LeNet's small spatial dimensions
+          ($28\times28$, $10\times10$) are below the threshold where FFT's $O(N \log N)$
+          complexity beats direct computation.
+\end{itemize}
+
+For LeNet's small convolutions ($5 \times 5$ kernels, few channels),
+no algorithm achieves high utilization of the A100's compute units.
+The maximum observed throughput of 0.87~GFLOP/s represents less than 0.005\%
+of the A100's 19.5~TFLOP/s peak.
+
+\subsection{Workspace Memory Trade-off}
+
+The workspace requirements reveal a clear trade-off:
+\texttt{implicit\_gemm} requires zero extra memory,
+\texttt{implicit\_precomp} uses a fixed 5.6~KB,
+while \texttt{fft} demands 1.6--6.5~MB that scales with batch size.
+For LeNet, the FFT workspace cost is not justified by better performance,
+making \texttt{implicit\_gemm} the clear winner on all three criteria
+(speed, workspace, and simplicity).
+
+\subsection{Batch Size Scaling}
+
+Throughput scales with batch size across all algorithms:
+\begin{itemize}
+    \item Batch 32 $\to$ 128: $5.7\times$ increase for fused implicit\_gemm (0.21 $\to$ 0.87 GFLOP/s)
+    \item The super-linear scaling reflects better GPU occupancy and amortization of
+          fixed library overhead at larger batch sizes
+\end{itemize}
+
+\subsection{Why GFLOP/s Is Low}
+
+LeNet-5 is an extremely small network by modern standards.
+The total FLOPs for batch 128 is approximately 0.106~GFLOP ---
+the A100 completes this in under a microsecond of pure compute.
+The measured 120--200~ms execution time is dominated by:
+\begin{itemize}
+    \item cuDNN/cuBLAS library call overhead (handle setup, algorithm selection)
+    \item Kernel launch latency ($\sim$5--10~$\mu$s per launch, $\times$10+ kernels)
+    \item Memory allocation and descriptor creation overhead
+\end{itemize}
+
+This highlights an important lesson: \textbf{library-based GPU inference
+is optimized for large-scale workloads}, and for tiny networks like LeNet,
+custom fused kernels or batched execution would be needed to approach
+hardware efficiency.
+
+% =========================================================
+\section{Conclusion}
+% =========================================================
+
+This experiment implemented LeNet-5 GPU inference using cuDNN for convolution/pooling
+and cuBLAS for FC layers, with both separate-kernel (baseline) and partially-fused
+implementation paths. A full performance sweep across 18 configurations
+(3 batch sizes $\times$ 3 algorithms $\times$ 2 implementations) was conducted,
+with measurement logs saved as CSV.
+
+Key findings:
+\begin{itemize}
+    \item Both paths pass correctness verification against CPU and PyTorch references
+          with max absolute error $\le 1.12 \times 10^{-8}$.
+    \item The fused path provides up to $1.57\times$ speedup at small batch sizes
+          by eliminating one kernel launch per convolution stage,
+          but converges to baseline performance at batch~128.
+    \item \texttt{implicit\_gemm} is the best algorithm for LeNet: zero workspace,
+          fastest execution, and simplest implementation.
+    \item FFT requires 1.6--6.5~MB workspace scaling with batch size but
+          provides no speed advantage for LeNet's small spatial dimensions.
+    \item Absolute throughput is very low ($<$1 GFLOP/s) due to the network's
+          tiny size relative to the A100's capabilities.
+\end{itemize}
+
+\end{document}

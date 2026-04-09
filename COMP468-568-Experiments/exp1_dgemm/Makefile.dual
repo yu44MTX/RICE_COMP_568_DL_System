@@ -1,0 +1,52 @@
+NVCC ?= nvcc
+ARCH ?= -arch=sm_80
+# Override CXXFLAGS to avoid conda/environment gcc flags
+CXXFLAGS := -O3 -std=c++17
+INCLUDES := -I./src
+
+# Derive CUDA library paths from nvcc (NVIDIA HPC SDK layout)
+CUDA_BIN := $(shell which $(NVCC))
+CUDA_HOME := $(shell dirname $(shell dirname $(CUDA_BIN)))
+CUDA_LIB := $(CUDA_HOME)/lib64
+SDK_CUDA_DIR := $(shell dirname $(CUDA_HOME))
+SDK_BASE := $(shell dirname $(SDK_CUDA_DIR))
+MATH_LIB := $(SDK_BASE)/math_libs/lib64
+
+# Link against cuBLAS and cuBLASLt from system CUDA
+LIBS := -L$(CUDA_LIB) -L$(MATH_LIB) -lcublas -lcublasLt
+
+# Source files
+SRC_OPTIMIZED := src/main.cu
+SRC_BASELINE := src/main_baseline.cu
+
+# Binary directory and targets
+BIN_DIR := bin
+TARGET_OPTIMIZED := $(BIN_DIR)/dgemm
+TARGET_BASELINE := $(BIN_DIR)/dgemm_baseline
+
+# Build both versions by default
+all: $(TARGET_OPTIMIZED) $(TARGET_BASELINE)
+
+# Build only optimized version
+optimized: $(TARGET_OPTIMIZED)
+
+# Build only baseline version
+baseline: $(TARGET_BASELINE)
+
+$(BIN_DIR):
+	mkdir -p $(BIN_DIR)
+
+# Optimized version (uses gemm_kernel.cuh with 64x64 blocks, 2x2 per thread)
+$(TARGET_OPTIMIZED): $(SRC_OPTIMIZED) src/gemm_kernel.cuh | $(BIN_DIR)
+	$(NVCC) $(ARCH) $(CXXFLAGS) $(INCLUDES) $(SRC_OPTIMIZED) -o $@ $(LIBS)
+	@echo "Built optimized version: $@"
+
+# Baseline version (uses gemm_kernel_baseline.cuh with 32x32 blocks, 1 per thread)
+$(TARGET_BASELINE): $(SRC_BASELINE) src/gemm_kernel_baseline.cuh | $(BIN_DIR)
+	$(NVCC) $(ARCH) $(CXXFLAGS) $(INCLUDES) $(SRC_BASELINE) -o $@ $(LIBS)
+	@echo "Built baseline version: $@"
+
+clean:
+	rm -rf $(BIN_DIR)
+
+.PHONY: all optimized baseline clean

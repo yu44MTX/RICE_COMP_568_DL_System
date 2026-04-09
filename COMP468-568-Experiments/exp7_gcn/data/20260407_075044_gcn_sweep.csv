@@ -1,0 +1,13 @@
+graph,hidden,impl,time_ms,edges_per_s,gflops,spmm_bw_gbs,accuracy
+../data/cora,64,baseline,114.69,118289.14,4.37,0.02,0.1001
+../data/cora,64,fused,104.65,129635.66,4.79,0.02,0.1001
+../data/cora,128,baseline,100.46,135032.50,9.97,0.03,0.1100
+../data/cora,128,fused,101.38,133807.76,9.88,0.03,0.1100
+../data/cora,256,baseline,105.77,128257.05,18.94,0.06,0.1285
+../data/cora,256,fused,85.05,159514.67,23.56,0.07,0.1285
+../data/citeseer,64,baseline,108.45,117491.98,14.52,0.02,0.0848
+../data/citeseer,64,fused,92.90,137154.64,16.94,0.02,0.0848
+../data/citeseer,128,baseline,99.35,128249.08,31.69,0.04,0.0894
+../data/citeseer,128,fused,87.41,145770.79,36.02,0.04,0.0894
+../data/citeseer,256,baseline,106.71,119413.27,59.01,0.07,0.1646
+../data/citeseer,256,fused,93.01,136993.87,67.69,0.08,0.1646
